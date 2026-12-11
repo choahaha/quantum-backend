@@ -7,3 +7,5 @@ matplotlib>=3.8.0
 pylatexenc>=2.10
 supabase>=2.4
 PyJWT[crypto]>=2.8
+httpx>=0.25
+Pillow>=10.0

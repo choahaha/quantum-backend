@@ -8,7 +8,7 @@ import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from routers import grading, quantum
+from routers import grading, image, quantum
 
 app = FastAPI(
     title="Scratch Quantum API",
@@ -31,6 +31,7 @@ app.add_middleware(
 
 app.include_router(quantum.router)
 app.include_router(grading.router)
+app.include_router(image.router)
 
 
 if __name__ == "__main__":
