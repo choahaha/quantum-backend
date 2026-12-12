@@ -235,7 +235,8 @@ async def call_openai(mode: str, prompt: str, n: int, reference: Optional[bytes]
     api_key = os.environ.get("OPENAI_API_KEY", "")
     if not api_key:
         raise HTTPException(status_code=503, detail="not_configured")
-    model = os.environ.get("OPENAI_IMAGE_MODEL", "gpt-image-1")
+    # gpt-image-1 was shut down in October 2026; Flare is OpenAI's fast default image model
+    model = os.environ.get("OPENAI_IMAGE_MODEL", "gpt-image-2.6-flare")
     quality = os.environ.get("OPENAI_IMAGE_QUALITY", "medium")
     headers = {"Authorization": f"Bearer {api_key}"}
 
@@ -252,7 +253,6 @@ async def call_openai(mode: str, prompt: str, n: int, reference: Optional[bytes]
                     "quality": quality,
                     "background": "transparent",
                     "output_format": "png",
-                    "input_fidelity": "high",
                 },
                 files=[("image[]", ("costume.png", reference, "image/png"))],
             )
