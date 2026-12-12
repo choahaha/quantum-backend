@@ -144,6 +144,9 @@ def sprite_prompt(action: str) -> str:
         "Redraw the exact same character from the reference image, now: "
         f"{action}. Keep the same character design, body shape, face, colors, "
         "outline thickness and art style, as if it were another frame of the same cartoon. "
+        "Keep every part and accessory the character already has (for example rings, hats, "
+        "clothes, badges and straps) exactly as in the reference; only add or change what "
+        "the description asks for. "
         "One character only, full body, centered. Transparent background, "
         "no ground, no shadow, no text."
     )
