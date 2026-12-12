@@ -3,9 +3,11 @@ AI image generation for costumes and backdrops (OpenAI Images API).
 
 - mode "sprite": the selected costume is sent as a reference image and the
   model redraws the same character doing something else ("running").
-  The result is a transparent PNG trimmed to its content, longest side
-  240px, used as a bitmapResolution 2 costume (shown at 120px, the same
-  size as the built-in Zappy costumes).
+  By default the result is an SVG (vector) costume, so it stays sharp at any
+  size; the editor fits it to 120px. Each SVG candidate is its own request
+  (the API allows n=1 for SVG). If SVG output fails, it falls back to a
+  transparent PNG trimmed to its content, longest side 240px, used as a
+  bitmapResolution 2 costume (shown at 120px like the built-in Zappy).
 - mode "backdrop": a landscape picture is generated, center-cropped to 4:3
   and resized to 960x720 (a bitmapResolution 2 backdrop).
 
@@ -14,6 +16,7 @@ Each user gets a daily allowance and the whole service a daily cap, both
 counted in memory and reset at midnight in Korea; a restart resets them.
 """
 
+import asyncio
 import base64
 import io
 import logging
@@ -74,6 +77,8 @@ class ImageRequest(BaseModel):
 
 class GeneratedImage(BaseModel):
     image_base64: str
+    # "svg": UTF-8 SVG text, which the editor fits and centers itself (sizes are 0)
+    format: Literal["png", "svg"] = "png"
     width: int
     height: int
     rotation_center_x: int
@@ -147,7 +152,7 @@ def sprite_prompt(action: str) -> str:
         "Keep every part and accessory the character already has (for example rings, hats, "
         "clothes, badges and straps) exactly as in the reference; only add or change what "
         "the description asks for. "
-        "One character only, full body, centered. Transparent background, "
+        "One character only, full body, centered. No background: nothing behind the character, "
         "no ground, no shadow, no text."
     )
 
@@ -221,6 +226,24 @@ def process_backdrop(png: bytes) -> GeneratedImage:
     return _encode(img, BACKDROP_SIZE[0] // 2, BACKDROP_SIZE[1] // 2)
 
 
+def process_svg(data: bytes) -> GeneratedImage:
+    """Check the model returned an SVG document; the editor sanitizes, fits and centers it."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("SVG output is not UTF-8")
+    if "<svg" not in text[:2000]:
+        raise ValueError("SVG output has no <svg> element")
+    return GeneratedImage(
+        image_base64=base64.b64encode(data).decode("ascii"),
+        format="svg",
+        width=0,
+        height=0,
+        rotation_center_x=0,
+        rotation_center_y=0,
+    )
+
+
 def _encode(img: Image.Image, cx: int, cy: int) -> GeneratedImage:
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
@@ -233,8 +256,9 @@ def _encode(img: Image.Image, cx: int, cy: int) -> GeneratedImage:
     )
 
 
-async def call_openai(mode: str, prompt: str, n: int, reference: Optional[bytes]) -> List[bytes]:
-    """Call the OpenAI Images API and return the PNG bytes of each image."""
+async def call_openai(mode: str, prompt: str, n: int, reference: Optional[bytes],
+                      output_format: str = "png") -> List[bytes]:
+    """Call the OpenAI Images API and return the bytes (PNG, or SVG text) of each image."""
     api_key = os.environ.get("OPENAI_API_KEY", "")
     if not api_key:
         raise HTTPException(status_code=503, detail="not_configured")
@@ -245,18 +269,21 @@ async def call_openai(mode: str, prompt: str, n: int, reference: Optional[bytes]
 
     async with httpx.AsyncClient(timeout=OPENAI_TIMEOUT_S) as client:
         if mode == "sprite":
+            data = {
+                "model": model,
+                "prompt": prompt,
+                "n": str(n),
+                "size": "1024x1024",
+                "quality": quality,
+                "output_format": output_format,
+            }
+            # Transparency is a raster option; SVG output simply has no background shapes
+            if output_format == "png":
+                data["background"] = "transparent"
             response = await client.post(
                 f"{OPENAI_URL}/edits",
                 headers=headers,
-                data={
-                    "model": model,
-                    "prompt": prompt,
-                    "n": str(n),
-                    "size": "1024x1024",
-                    "quality": quality,
-                    "background": "transparent",
-                    "output_format": "png",
-                },
+                data=data,
                 files=[("image[]", ("costume.png", reference, "image/png"))],
             )
         else:
@@ -286,6 +313,31 @@ async def call_openai(mode: str, prompt: str, n: int, reference: Optional[bytes]
     return [base64.b64decode(item["b64_json"]) for item in response.json().get("data", [])]
 
 
+async def generate_sprites(prompt: str, n: int, reference: bytes) -> List[GeneratedImage]:
+    """Vector costumes by default; raster ones if SVG output is turned off or fails."""
+    if os.environ.get("IMAGE_SPRITE_FORMAT", "svg") == "svg":
+        results = await asyncio.gather(
+            *[call_openai("sprite", prompt, 1, reference, output_format="svg") for _ in range(n)],
+            return_exceptions=True,
+        )
+        images = []
+        for result in results:
+            if isinstance(result, HTTPException) and result.detail == "moderation_blocked":
+                raise result
+            if isinstance(result, BaseException):
+                log.warning("SVG sprite failed: %r", result)
+                continue
+            for data in result:
+                try:
+                    images.append(process_svg(data))
+                except ValueError as e:
+                    log.warning("SVG sprite unusable: %s", e)
+        if images:
+            return images
+        log.warning("No SVG sprite came back; falling back to PNG")
+    return [process_sprite(png) for png in await call_openai("sprite", prompt, n, reference)]
+
+
 @router.get("/api/image/quota")
 async def image_quota(user_id: str = Depends(get_current_user_id)):
     user_limit, _ = _limits()
@@ -313,9 +365,10 @@ async def generate_image(request: ImageRequest, user_id: str = Depends(get_curre
     # Kept so a teacher's question about an image can be traced back to its request
     log.info("image generate user=%s mode=%s prompt=%r", user_id, request.mode, prompt_text)
     try:
-        pngs = await call_openai(request.mode, prompt, n, reference)
-        process = process_sprite if request.mode == "sprite" else process_backdrop
-        images = [process(png) for png in pngs]
+        if request.mode == "sprite":
+            images = await generate_sprites(prompt, n, reference)
+        else:
+            images = [process_backdrop(png) for png in await call_openai("backdrop", prompt, n, None)]
     except HTTPException:
         quota.give_back(user_id)
         raise

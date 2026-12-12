@@ -49,9 +49,15 @@ class ImageEndpointTest(unittest.TestCase):
     def quota_left(self):
         return asyncio.run(image.image_quota(user_id="user-1"))
 
-    def fake_openai(self, pngs):
-        async def fake(mode, prompt, n, reference):
-            self.calls.append({"mode": mode, "prompt": prompt, "n": n, "reference": reference})
+    def fake_openai(self, pngs, svg=None):
+        """PNG requests get `pngs`; SVG requests get `svg` (bytes), or fail when it is an exception."""
+        async def fake(mode, prompt, n, reference, output_format="png"):
+            self.calls.append({"mode": mode, "prompt": prompt, "n": n, "reference": reference,
+                               "format": output_format})
+            if output_format == "svg":
+                if isinstance(svg, Exception) or svg is None:
+                    raise svg or HTTPException(status_code=502, detail="generation_failed")
+                return [svg] * n
             return pngs[:n]
         return mock.patch.object(image, "call_openai", fake)
 
@@ -127,3 +133,37 @@ class ImageEndpointTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+SVG = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><circle cx="512" cy="512" r="200"/></svg>'
+
+
+class SvgSpriteTest(ImageEndpointTest):
+    """Sprites are vector by default, one request per candidate, with a PNG fallback."""
+
+    def test_sprite_is_svg_by_default(self):
+        with self.fake_openai([_sprite_png()], svg=SVG):
+            status, body = self.generate(mode="sprite", prompt="running", reference_png=REFERENCE)
+        self.assertEqual(status, 200, body)
+        self.assertEqual([i["format"] for i in body["images"]], ["svg", "svg"])
+        self.assertEqual(base64.b64decode(body["images"][0]["image_base64"]), SVG)
+        self.assertEqual([(c["format"], c["n"]) for c in self.calls], [("svg", 1), ("svg", 1)])
+
+    def test_falls_back_to_png_when_svg_fails(self):
+        with self.fake_openai([_sprite_png(), _sprite_png()], svg=None):
+            status, body = self.generate(mode="sprite", prompt="running", reference_png=REFERENCE)
+        self.assertEqual(status, 200, body)
+        self.assertEqual([i["format"] for i in body["images"]], ["png", "png"])
+        self.assertEqual(self.calls[-1]["format"], "png")
+
+    def test_falls_back_to_png_when_svg_is_not_svg(self):
+        with self.fake_openai([_sprite_png(), _sprite_png()], svg=b"not an svg"):
+            status, body = self.generate(mode="sprite", prompt="running", reference_png=REFERENCE)
+        self.assertEqual([i["format"] for i in body["images"]], ["png", "png"])
+
+    def test_moderation_in_svg_is_not_retried_as_png(self):
+        blocked = HTTPException(status_code=422, detail="moderation_blocked")
+        with self.fake_openai([_sprite_png()], svg=blocked):
+            status, body = self.generate(mode="sprite", prompt="running", reference_png=REFERENCE)
+        self.assertEqual((status, body["detail"]), (422, "moderation_blocked"))
+        self.assertTrue(all(c["format"] == "svg" for c in self.calls))
